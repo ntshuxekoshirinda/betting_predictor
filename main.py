@@ -1,0 +1,285 @@
+from fastapi import FastAPI, HTTPException, Query, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+
+from schemas import SingleFixtureRequest, LogBetRequest, UpdateCLVRequest
+from ev_engine import ValuePredictorEngine
+from odds_api_client import OddsAPIClient
+from clv_tracker import CLVTracker
+
+app = FastAPI(
+    title="EPL Expected Value Engine API",
+    description="Dixon-Coles + Live Odds API + Kelly Staking + CLV Audit Backend",
+    version="1.1.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# --- Custom OpenAPI Generator (Bypasses Python 3.9 Pydantic V2 Schema Bug) ---
+def custom_openapi():
+    if app.openapi_schema:
+        return app.openapi_schema
+
+    schema = {
+        "openapi": "3.0.2",
+        "info": {
+            "title": app.title,
+            "version": app.version,
+            "description": app.description,
+        },
+        "paths": {
+            "/health": {
+                "get": {
+                    "summary": "Health Check",
+                    "responses": {
+                        "200": {
+                            "description": "Successful Response",
+                            "content": {
+                                "application/json": {
+                                    "example": {"status": "healthy", "model_trained": True}
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+            "/predict": {
+                "post": {
+                    "summary": "Predict Single Fixture Value",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "home_team": {"type": "string", "example": "Arsenal"},
+                                        "away_team": {"type": "string", "example": "Chelsea"},
+                                        "home_odds": {"type": "number", "example": 2.10},
+                                        "draw_odds": {"type": "number", "example": 3.40},
+                                        "away_odds": {"type": "number", "example": 3.80},
+                                        "bankroll": {"type": "number", "example": 1000.0},
+                                        "kelly_fraction": {"type": "number", "example": 0.25},
+                                    },
+                                    "required": ["home_team", "away_team", "home_odds", "draw_odds", "away_odds"],
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "Successful Response"}},
+                }
+            },
+            "/value-bets": {
+                "get": {
+                    "summary": "Fetch Live Value Bets",
+                    "parameters": [
+                        {"name": "bankroll", "in": "query", "schema": {"type": "number", "default": 1000.0}},
+                        {"name": "kelly_fraction", "in": "query", "schema": {"type": "number", "default": 0.25}},
+                        {"name": "regions", "in": "query", "schema": {"type": "string", "default": "uk,eu"}},
+                    ],
+                    "responses": {"200": {"description": "Successful Response"}},
+                }
+            },
+            "/clv/log-bet": {
+                "post": {
+                    "summary": "Log Bet Snapshot",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "fixture": {"type": "string", "example": "Arsenal vs Chelsea"},
+                                        "home_team": {"type": "string", "example": "Arsenal"},
+                                        "away_team": {"type": "string", "example": "Chelsea"},
+                                        "bet_selection": {"type": "string", "example": "home"},
+                                        "placed_odds": {"type": "number", "example": 2.10},
+                                        "model_prob": {"type": "number", "example": 0.5611},
+                                        "model_ev": {"type": "number", "example": 0.1784},
+                                        "recommended_stake": {"type": "number", "example": 40.54},
+                                    },
+                                    "required": [
+                                        "fixture",
+                                        "home_team",
+                                        "away_team",
+                                        "bet_selection",
+                                        "placed_odds",
+                                        "model_prob",
+                                        "model_ev",
+                                        "recommended_stake",
+                                    ],
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"201": {"description": "Created"}},
+                }
+            },
+            "/clv/update-closing": {
+                "post": {
+                    "summary": "Update Closing Line Odds",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "snapshot_id": {"type": "integer", "example": 1},
+                                        "closing_odds": {"type": "number", "example": 1.95},
+                                        "result": {"type": "string", "example": "WON"},
+                                    },
+                                    "required": ["snapshot_id", "closing_odds"],
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "Successful Response"}},
+                }
+            },
+            "/clv/performance": {
+                "get": {
+                    "summary": "Get CLV Audit Performance Metrics",
+                    "responses": {"200": {"description": "Successful Response"}},
+                }
+            },
+        },
+    }
+
+    app.openapi_schema = schema
+    return app.openapi_schema
+
+
+# Directly assign the function to override FastAPI's openapi routine
+app.openapi = custom_openapi
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        content={"detail": exc.errors(), "body": exc.body},
+    )
+
+
+engine = None
+odds_client = None
+clv_tracker = None
+
+
+@app.on_event("startup")
+def startup_event():
+    global engine, odds_client, clv_tracker
+    engine = ValuePredictorEngine()
+    engine.train_model_from_db()
+    odds_client = OddsAPIClient()
+    clv_tracker = CLVTracker()
+
+
+@app.get("/health", status_code=status.HTTP_200_OK)
+def health_check():
+    return {"status": "healthy", "model_trained": engine is not None}
+
+
+@app.post("/predict")
+def predict_single_fixture(payload: SingleFixtureRequest):
+    if engine is None:
+        raise HTTPException(status_code=500, detail="Engine not initialized.")
+
+    engine.bankroll = payload.bankroll
+    engine.kelly_fraction = payload.kelly_fraction
+
+    try:
+        return engine.predict_fixture_value(
+            payload.home_team,
+            payload.away_team,
+            payload.home_odds,
+            payload.draw_odds,
+            payload.away_odds,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Prediction error: {str(e)}")
+
+
+@app.get("/value-bets")
+def get_live_value_bets(
+    bankroll: float = Query(default=1000.0, gt=0.0),
+    kelly_fraction: float = Query(default=0.25, gt=0.0, le=1.0),
+    regions: str = Query(default="uk,eu"),
+):
+    if engine is None or odds_client is None:
+        raise HTTPException(status_code=500, detail="Services not initialized.")
+
+    odds_df = odds_client.fetch_live_epl_odds(regions=regions)
+    if odds_df.empty:
+        raise HTTPException(status_code=502, detail="Unable to retrieve live market odds.")
+
+    engine.bankroll = bankroll
+    engine.kelly_fraction = kelly_fraction
+
+    results = []
+    value_count = 0
+
+    for _, row in odds_df.iterrows():
+        try:
+            res = engine.predict_fixture_value(
+                row["home_team"], row["away_team"], row["home_odds"], row["draw_odds"], row["away_odds"]
+            )
+            if res["home"]["is_value"] or res["draw"]["is_value"] or res["away"]["is_value"]:
+                value_count += 1
+            results.append(res)
+        except Exception:
+            continue
+
+    return {
+        "total_fixtures_analyzed": len(results),
+        "value_opportunities_found": value_count,
+        "bankroll_used": bankroll,
+        "kelly_fraction_used": kelly_fraction,
+        "results": results,
+    }
+
+
+@app.post("/clv/log-bet", status_code=status.HTTP_201_CREATED)
+def log_bet_snapshot(payload: LogBetRequest):
+    if clv_tracker is None:
+        raise HTTPException(status_code=500, detail="CLV Tracker service not initialized.")
+    try:
+        bet_id = clv_tracker.log_bet_snapshot(
+            payload.fixture, payload.home_team, payload.away_team,
+            payload.bet_selection, payload.placed_odds,
+            payload.model_prob, payload.model_ev, payload.recommended_stake
+        )
+        return {"status": "success", "snapshot_id": bet_id}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/clv/update-closing")
+def update_closing_line(payload: UpdateCLVRequest):
+    if clv_tracker is None:
+        raise HTTPException(status_code=500, detail="CLV Tracker service not initialized.")
+    try:
+        clv_tracker.update_closing_line(payload.snapshot_id, payload.closing_odds, payload.result)
+        return {"status": "success", "message": f"Updated snapshot #{payload.snapshot_id}"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/clv/performance")
+def get_clv_performance():
+    if clv_tracker is None:
+        raise HTTPException(status_code=500, detail="CLV Tracker service not initialized.")
+    try:
+        return clv_tracker.get_clv_metrics()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
