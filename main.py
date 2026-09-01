@@ -2,18 +2,22 @@ from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
-from schemas import SingleFixtureRequest, LogBetRequest, UpdateCLVRequest
+from schemas import SingleFixtureRequest
 from ev_engine import ValuePredictorEngine
 from odds_api_client import OddsAPIClient
 from clv_tracker import CLVTracker
+from clv_scheduler import AutoCLVWorker
 
+# 1. Instantiate FastAPI Application
 app = FastAPI(
     title="EPL Expected Value Engine API",
-    description="Dixon-Coles + Live Odds API + Kelly Staking + CLV Audit Backend",
-    version="1.1.0",
+    description="Dixon-Coles + Live Odds API + Kelly Staking + Auto-CLV Scheduler Backend",
+    version="1.2.0",
 )
 
+# 2. Configure CORS Middleware
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -23,7 +27,25 @@ app.add_middleware(
 )
 
 
-# --- Custom OpenAPI Generator (Bypasses Python 3.9 Pydantic V2 Schema Bug) ---
+# 3. Request Schemas for CLV Endpoints
+class LogBetRequest(BaseModel):
+    fixture: str = Field(..., example="Arsenal vs Chelsea")
+    home_team: str = Field(..., example="Arsenal")
+    away_team: str = Field(..., example="Chelsea")
+    bet_selection: str = Field(..., description="home, draw, or away", example="home")
+    placed_odds: float = Field(..., gt=1.0, example=2.10)
+    model_prob: float = Field(..., gt=0.0, lt=1.0, example=0.5611)
+    model_ev: float = Field(..., example=0.1784)
+    recommended_stake: float = Field(..., ge=0.0, example=40.54)
+
+
+class UpdateCLVRequest(BaseModel):
+    snapshot_id: int = Field(..., example=1)
+    closing_odds: float = Field(..., gt=1.0, example=1.95)
+    result: str = Field(default="PENDING", description="WON, LOST, VOID, or PENDING", example="WON")
+
+
+# 4. Custom OpenAPI Generator (Bypasses Python 3.9 Pydantic V2 Schema Bug)
 def custom_openapi():
     if app.openapi_schema:
         return app.openapi_schema
@@ -159,31 +181,48 @@ def custom_openapi():
     return app.openapi_schema
 
 
-# Directly assign the function to override FastAPI's openapi routine
 app.openapi = custom_openapi
 
 
+# 5. Request Validation Error Handler
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    print(f"[Validation Error] Payload: {exc.body}")
+    print(f"[Validation Error] Details: {exc.errors()}")
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content={"detail": exc.errors(), "body": exc.body},
     )
 
 
+# Service Instances
 engine = None
 odds_client = None
 clv_tracker = None
+worker = None
 
 
 @app.on_event("startup")
 def startup_event():
-    global engine, odds_client, clv_tracker
+    global engine, odds_client, clv_tracker, worker
     engine = ValuePredictorEngine()
     engine.train_model_from_db()
     odds_client = OddsAPIClient()
     clv_tracker = CLVTracker()
+    
+    # Initialize and launch background scheduler
+    worker = AutoCLVWorker()
+    worker.start()
 
+
+@app.on_event("shutdown")
+def shutdown_event():
+    global worker
+    if worker and worker.scheduler.running:
+        worker.scheduler.shutdown()
+
+
+# --- Core Model Endpoints ---
 
 @app.get("/health", status_code=status.HTTP_200_OK)
 def health_check():
@@ -212,9 +251,9 @@ def predict_single_fixture(payload: SingleFixtureRequest):
 
 @app.get("/value-bets")
 def get_live_value_bets(
-    bankroll: float = Query(default=1000.0, gt=0.0),
-    kelly_fraction: float = Query(default=0.25, gt=0.0, le=1.0),
-    regions: str = Query(default="uk,eu"),
+    bankroll: float = Query(default=1000.0, gt=0.0, description="Total betting capital"),
+    kelly_fraction: float = Query(default=0.25, gt=0.0, le=1.0, description="Fractional Kelly multiplier"),
+    regions: str = Query(default="uk,eu", description="Bookmaker regions for The Odds API"),
 ):
     if engine is None or odds_client is None:
         raise HTTPException(status_code=500, detail="Services not initialized.")
@@ -232,10 +271,15 @@ def get_live_value_bets(
     for _, row in odds_df.iterrows():
         try:
             res = engine.predict_fixture_value(
-                row["home_team"], row["away_team"], row["home_odds"], row["draw_odds"], row["away_odds"]
+                row["home_team"],
+                row["away_team"],
+                row["home_odds"],
+                row["draw_odds"],
+                row["away_odds"],
             )
             if res["home"]["is_value"] or res["draw"]["is_value"] or res["away"]["is_value"]:
                 value_count += 1
+
             results.append(res)
         except Exception:
             continue
@@ -249,19 +293,26 @@ def get_live_value_bets(
     }
 
 
+# --- CLV Audit Endpoints ---
+
 @app.post("/clv/log-bet", status_code=status.HTTP_201_CREATED)
 def log_bet_snapshot(payload: LogBetRequest):
     if clv_tracker is None:
         raise HTTPException(status_code=500, detail="CLV Tracker service not initialized.")
     try:
         bet_id = clv_tracker.log_bet_snapshot(
-            payload.fixture, payload.home_team, payload.away_team,
-            payload.bet_selection, payload.placed_odds,
-            payload.model_prob, payload.model_ev, payload.recommended_stake
+            payload.fixture,
+            payload.home_team,
+            payload.away_team,
+            payload.bet_selection,
+            payload.placed_odds,
+            payload.model_prob,
+            payload.model_ev,
+            payload.recommended_stake,
         )
         return {"status": "success", "snapshot_id": bet_id}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=f"Failed to log bet snapshot: {str(e)}")
 
 
 @app.post("/clv/update-closing")
@@ -270,9 +321,12 @@ def update_closing_line(payload: UpdateCLVRequest):
         raise HTTPException(status_code=500, detail="CLV Tracker service not initialized.")
     try:
         clv_tracker.update_closing_line(payload.snapshot_id, payload.closing_odds, payload.result)
-        return {"status": "success", "message": f"Updated snapshot #{payload.snapshot_id}"}
+        return {
+            "status": "success",
+            "message": f"Updated snapshot #{payload.snapshot_id} with closing odds {payload.closing_odds}",
+        }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=f"Failed to update closing odds: {str(e)}")
 
 
 @app.get("/clv/performance")
@@ -282,4 +336,4 @@ def get_clv_performance():
     try:
         return clv_tracker.get_clv_metrics()
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=f"Failed to compute CLV metrics: {str(e)}")
