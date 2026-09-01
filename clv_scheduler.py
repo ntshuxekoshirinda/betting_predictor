@@ -6,6 +6,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from odds_api_client import OddsAPIClient
 from ev_engine import ValuePredictorEngine
 
+
 class MatchAwareCLVWorker:
     def __init__(self):
         self.db_url = os.getenv("DATABASE_URL")
@@ -17,27 +18,61 @@ class MatchAwareCLVWorker:
         return psycopg2.connect(self.db_url, cursor_factory=RealDictCursor)
 
     def daily_fixture_sync(self):
-        """Runs once daily: Checks if there are games today and schedules targeted odds calls."""
+        """Runs daily at 08:00 UTC: Analyzes today's match schedule and dynamically registers API calls."""
         odds_df = self.odds_client.fetch_live_epl_odds(regions="uk,eu")
         if odds_df.empty:
+            print("[Scheduler] Fetch empty or market unavailable.")
             return
 
-        # Filter fixtures scheduled for today
         now = datetime.utcnow()
-        today_fixtures = odds_df[odds_df['commence_time'].dt.date == now.date()] if 'commence_time' in odds_df.columns else odds_df
+        
+        # Filter fixtures kicking off today
+        if "commence_time" in odds_df.columns:
+            today_fixtures = odds_df[odds_df["commence_time"].dt.date == now.date()]
+        else:
+            today_fixtures = odds_df
 
         if today_fixtures.empty:
-            print("[Scheduler] No EPL matches scheduled today. Skipping odds polling.")
+            print("[Scheduler] No EPL matches scheduled today. Zero API polling jobs scheduled.")
             return
 
-        print(f"[Scheduler] Found {len(today_fixtures)} matches today. Scheduling targeted jobs.")
+        print(f"[Scheduler] Found {len(today_fixtures)} matches today. Registering match-driven jobs...")
 
-        # Trigger immediate evaluation for today's match window
+        for _, match in today_fixtures.iterrows():
+            commence_time = match.get("commence_time")
+            if not isinstance(commence_time, datetime):
+                continue
+
+            # Schedule Value Bet capture 2 hours before kickoff
+            pre_match_time = commence_time - timedelta(hours=2)
+            if pre_match_time > now:
+                job_id = f"val_{match['home_team']}_{commence_time.strftime('%Y%m%d%H%M')}"
+                self.scheduler.add_job(
+                    self.poll_and_log_value_bets,
+                    "date",
+                    run_date=pre_match_time,
+                    id=job_id,
+                    replace_existing=True,
+                )
+                print(f"[Scheduler] Job '{job_id}' registered for {pre_match_time} UTC")
+
+            # Schedule Closing Odds Resolution at Kickoff
+            if commence_time > now:
+                close_job_id = f"close_{match['home_team']}_{commence_time.strftime('%Y%m%d%H%M')}"
+                self.scheduler.add_job(
+                    self.resolve_closing_lines,
+                    "date",
+                    run_date=commence_time,
+                    id=close_job_id,
+                    replace_existing=True,
+                )
+                print(f"[Scheduler] Job '{close_job_id}' registered for {commence_time} UTC")
+
+        # Run an immediate evaluation for matches starting soon
         self.poll_and_log_value_bets(today_fixtures)
-        self.resolve_closing_lines(today_fixtures)
 
     def poll_and_log_value_bets(self, odds_df=None):
-        """Fetch live market odds and evaluate EV only when matches are active."""
+        """Fetch live market odds and evaluate EV for active market fixtures."""
         if odds_df is None or odds_df.empty:
             odds_df = self.odds_client.fetch_live_epl_odds(regions="uk,eu")
 
@@ -62,25 +97,38 @@ class MatchAwareCLVWorker:
                 for _, row in odds_df.iterrows():
                     try:
                         res = self.engine.predict_fixture_value(
-                            row["home_team"], row["away_team"],
-                            row["home_odds"], row["draw_odds"], row["away_odds"]
+                            row["home_team"],
+                            row["away_team"],
+                            row["home_odds"],
+                            row["draw_odds"],
+                            row["away_odds"],
                         )
                         for selection in ["home", "draw", "away"]:
                             outcome = res[selection]
                             if outcome["is_value"]:
                                 fixture_name = f"{row['home_team']} vs {row['away_team']}"
-                                cur.execute(insert_query, (
-                                    fixture_name, row["home_team"], row["away_team"],
-                                    selection, outcome["odds"], outcome["prob"],
-                                    outcome["ev"], outcome["recommended_stake"],
-                                    row["home_team"], row["away_team"], selection
-                                ))
+                                cur.execute(
+                                    insert_query,
+                                    (
+                                        fixture_name,
+                                        row["home_team"],
+                                        row["away_team"],
+                                        selection,
+                                        outcome["odds"],
+                                        outcome["prob"],
+                                        outcome["ev"],
+                                        outcome["recommended_stake"],
+                                        row["home_team"],
+                                        row["away_team"],
+                                        selection,
+                                    ),
+                                )
                     except Exception as e:
                         print(f"[Worker Error] Fixture evaluation failed: {e}")
                 conn.commit()
 
     def resolve_closing_lines(self, odds_df=None):
-        """Lock in closing line odds at kickoff."""
+        """Lock in closing line odds at match kickoff."""
         if odds_df is None or odds_df.empty:
             odds_df = self.odds_client.fetch_live_epl_odds(regions="uk,eu")
 
@@ -97,23 +145,31 @@ class MatchAwareCLVWorker:
         with self._get_connection() as conn:
             with conn.cursor() as cur:
                 for _, row in odds_df.iterrows():
-                    cur.execute(update_query, (
-                        row["home_odds"], row["home_odds"],
-                        row["home_team"], row["away_team"]
-                    ))
+                    cur.execute(
+                        update_query,
+                        (
+                            row["home_odds"],
+                            row["home_odds"],
+                            row["home_team"],
+                            row["away_team"],
+                        ),
+                    )
                 conn.commit()
 
     def start(self):
         """Start scheduler with match-aware cron timing."""
-        # Run fixture sync once every morning at 08:00 UTC
-        self.scheduler.add_job(self.daily_fixture_sync, 'cron', hour=8, minute=0, id='daily_sync')
-        
-        # Backup polling on Saturday/Sunday afternoons during typical EPL game windows
+        # 1. Register daily morning sync at 08:00 UTC
         self.scheduler.add_job(
-            self.daily_fixture_sync, 
-            'cron', 
-            day_of_week='sat,sun', 
-            hour='12,14,17', 
-            id='weekend_matchday_sync'
+            self.daily_fixture_sync, "cron", hour=8, minute=0, id="daily_sync", replace_existing=True
         )
+
+        # 2. Start APScheduler engine
         self.scheduler.start()
+
+        # 3. Trigger initial sync immediately on application boot
+        self.daily_fixture_sync()
+
+    def stop(self):
+        """Gracefully stop background scheduler."""
+        if self.scheduler.running:
+            self.scheduler.shutdown()

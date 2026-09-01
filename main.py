@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -8,13 +9,43 @@ from schemas import SingleFixtureRequest
 from ev_engine import ValuePredictorEngine
 from odds_api_client import OddsAPIClient
 from clv_tracker import CLVTracker
-from clv_scheduler import AutoCLVWorker
+from clv_scheduler import MatchAwareCLVWorker
+
+# Global Service Instances
+engine = None
+odds_client = None
+clv_tracker = None
+worker = None
+
+
+# Modern FastAPI Lifespan Handler (Replaces @app.on_event)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global engine, odds_client, clv_tracker, worker
+    
+    # --- Startup Execution ---
+    engine = ValuePredictorEngine()
+    engine.train_model_from_db()
+    odds_client = OddsAPIClient()
+    clv_tracker = CLVTracker()
+    
+    # Initialize and launch match-aware background scheduler
+    worker = MatchAwareCLVWorker()
+    worker.start()
+    
+    yield  # Application runs during this period
+    
+    # --- Shutdown Execution ---
+    if worker and worker.scheduler.running:
+        worker.scheduler.shutdown()
+
 
 # 1. Instantiate FastAPI Application
 app = FastAPI(
     title="EPL Expected Value Engine API",
     description="Dixon-Coles + Live Odds API + Kelly Staking + Auto-CLV Scheduler Backend",
     version="1.2.0",
+    lifespan=lifespan,
 )
 
 # 2. Configure CORS Middleware
@@ -193,33 +224,6 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content={"detail": exc.errors(), "body": exc.body},
     )
-
-
-# Service Instances
-engine = None
-odds_client = None
-clv_tracker = None
-worker = None
-
-
-@app.on_event("startup")
-def startup_event():
-    global engine, odds_client, clv_tracker, worker
-    engine = ValuePredictorEngine()
-    engine.train_model_from_db()
-    odds_client = OddsAPIClient()
-    clv_tracker = CLVTracker()
-    
-    # Initialize and launch background scheduler
-    worker = AutoCLVWorker()
-    worker.start()
-
-
-@app.on_event("shutdown")
-def shutdown_event():
-    global worker
-    if worker and worker.scheduler.running:
-        worker.scheduler.shutdown()
 
 
 # --- Core Model Endpoints ---
