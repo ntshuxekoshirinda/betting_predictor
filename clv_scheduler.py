@@ -72,14 +72,15 @@ class MatchAwareCLVWorker:
         self.poll_and_log_value_bets(today_fixtures)
 
     def poll_and_log_value_bets(self, odds_df=None):
-        """Fetch live market odds and evaluate EV for active market fixtures."""
+        """Fetch live market odds and evaluate EV only when matches are active."""
         if odds_df is None or odds_df.empty:
             odds_df = self.odds_client.fetch_live_epl_odds(regions="uk,eu")
 
         if odds_df.empty:
             return
 
-        if not self.engine.model_fitted:
+        # Safely train if model attribute isn't set or evaluates to False
+        if not getattr(self.engine, "model_fitted", False):
             self.engine.train_model_from_db()
 
         insert_query = """

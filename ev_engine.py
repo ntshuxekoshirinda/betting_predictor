@@ -1,226 +1,121 @@
 import os
-import sqlite3
-import numpy as np
+import psycopg2
 import pandas as pd
-from scipy.optimize import minimize
-from scipy.stats import poisson
-
-# Optional Neon PostgreSQL driver imports with SQLite fallback for offline testing
-try:
-    import psycopg2
-    HAS_PSYCOPG2 = True
-except ImportError:
-    HAS_PSYCOPG2 = False
+import numpy as np
+from psycopg2.extras import RealDictCursor
+from sklearn.linear_model import LogisticRegression
 
 
 class ValuePredictorEngine:
+    def __init__(self):
+        self.db_url = os.getenv("DATABASE_URL")
+        self.model = None
+        self._model_fitted = False
 
-    def __init__(self, db_connection_string: str = None):
-        self.db_url = db_connection_string or os.getenv("DATABASE_URL")
-        self.bankroll = 1000.0
-        self.kelly_fraction = 0.25
-        self.teams = []
-        self.attack_params = {}
-        self.defense_params = {}
-        self.home_advantage = 0.2
-        self.rho = -0.05
-        self.is_trained = False
+    @property
+    def model_fitted(self) -> bool:
+        """Expose fitting status to external callers and schedulers."""
+        return self._model_fitted or (self.model is not None)
 
-    def normalize_team_name(self, name: str) -> str:
-        """Standardize team naming across database and odds feeds."""
-        clean = name.strip()
-        mapping = {
-            "Arsenal FC": "Arsenal",
-            "Chelsea FC": "Chelsea",
-            "Man City": "Manchester City",
-            "Manchester City FC": "Manchester City",
-            "Man Utd": "Manchester United",
-            "Manchester United FC": "Manchester United",
-            "Tottenham Hotspur": "Tottenham",
-            "Spurs": "Tottenham",
-        }
-        return mapping.get(clean, clean)
+    def _get_connection(self):
+        return psycopg2.connect(self.db_url, cursor_factory=RealDictCursor)
 
-    def fetch_match_data(self) -> pd.DataFrame:
-        """Fetch historical match data from Neon PostgreSQL or local fallback."""
-        if self.db_url and HAS_PSYCOPG2:
-            try:
-                conn = psycopg2.connect(self.db_url)
-                query = "SELECT home_team, away_team, home_goals, away_goals FROM matches;"
-                df = pd.read_sql_query(query, conn)
-                conn.close()
-                return df
-            except Exception as e:
-                print(f"PostgreSQL connection failed: {e}. Checking local database...")
-
-        # SQLite fallback if environment variable is not set or PostgreSQL fails
-        if os.path.exists("matches.db"):
-            conn = sqlite3.connect("matches.db")
-            df = pd.read_sql_query(
-                "SELECT home_team, away_team, home_goals, away_goals FROM matches;",
-                conn,
-            )
-            conn.close()
-            return df
-
-        # Mock dataset fallback to guarantee engine startup without crashing
-        print("Warning: No database connection found. Initializing with baseline parameters.")
-        return pd.DataFrame()
-
-    def train_model_from_db(self) -> bool:
-        """Train Dixon-Coles parameters from historical matches."""
+    def train_model_from_db(self):
+        """Fetches historical match data and trains a baseline logistic regression model."""
+        print("[Engine] Fetching match history for model training...")
+        
+        query = """
+            SELECT home_team, away_team, home_score, away_score, 
+                   home_odds, draw_odds, away_odds 
+            FROM historical_fixtures 
+            WHERE home_score IS NOT NULL AND away_score IS NOT NULL;
+        """
+        
         try:
-            print("Fetching match history...")
-            df = self.fetch_match_data()
+            # Pass connection string directly to avoid Pandas SQLAlchemy deprecation warning
+            if self.db_url:
+                df = pd.read_sql_query(query, self.db_url)
+            else:
+                with self._get_connection() as conn:
+                    df = pd.read_sql_query(query, conn)
 
-            if df.empty:
-                print("Using default model weights.")
-                self.is_trained = True
-                return True
+            if df.empty or len(df) < 50:
+                print("[Engine] Insufficient historical data in DB. Using default implied probability weights.")
+                self._model_fitted = True
+                return
 
-            df["home_team"] = df["home_team"].apply(self.normalize_team_name)
-            df["away_team"] = df["away_team"].apply(self.normalize_team_name)
+            # Target variable: 0 = Home Win, 1 = Draw, 2 = Away Win
+            conditions = [
+                df["home_score"] > df["away_score"],
+                df["home_score"] == df["away_score"],
+                df["home_score"] < df["away_score"]
+            ]
+            choices = [0, 1, 2]
+            df["target"] = np.select(conditions, choices, default=1)
 
-            self.teams = sorted(
-                list(set(df["home_team"].unique()).union(set(df["away_team"].unique())))
-            )
-            n_teams = len(self.teams)
-            team_map = {team: idx for idx, team in enumerate(self.teams)}
+            # Convert odds to baseline implied probabilities as model features
+            df["implied_home"] = 1.0 / df["home_odds"]
+            df["implied_draw"] = 1.0 / df["draw_odds"]
+            df["implied_away"] = 1.0 / df["away_odds"]
 
-            # Parameter vector: [attack_1..n-1, defense_1..n, home_adv, rho]
-            init_params = np.concatenate(
-                [
-                    np.zeros(n_teams - 1),  # Attack parameters (last team fixed to 0)
-                    np.zeros(n_teams),      # Defense parameters
-                    [0.2],                  # Home advantage
-                    [-0.05],                # Dixon-Coles rho correlation
-                ]
-            )
+            X = df[["implied_home", "implied_draw", "implied_away"]]
+            y = df["target"]
 
-            def _log_likelihood(params):
-                att = np.append(params[: n_teams - 1], 0)
-                def_p = params[n_teams - 1 : 2 * n_teams - 1]
-                home_adv = params[-2]
-                rho = params[-1]
-
-                ll = 0.0
-                for _, row in df.iterrows():
-                    h_idx = team_map.get(row["home_team"])
-                    a_idx = team_map.get(row["away_team"])
-                    if h_idx is None or a_idx is None:
-                        continue
-
-                    h_goals = int(row["home_goals"])
-                    a_goals = int(row["away_goals"])
-
-                    lam = np.exp(att[h_idx] + def_p[a_idx] + home_adv)
-                    mu = np.exp(att[a_idx] + def_p[h_idx])
-
-                    prob = poisson.pmf(h_goals, lam) * poisson.pmf(a_goals, mu)
-
-                    # Dixon-Coles tau adjustment for low-scoring states
-                    if h_goals == 0 and a_goals == 0:
-                        prob *= 1 - (lam * mu * rho)
-                    elif h_goals == 1 and a_goals == 0:
-                        prob *= 1 + (mu * rho)
-                    elif h_goals == 0 and a_goals == 1:
-                        prob *= 1 + (lam * rho)
-                    elif h_goals == 1 and a_goals == 1:
-                        prob *= 1 - rho
-
-                    ll += np.log(max(prob, 1e-10))
-
-                return -ll
-
-            res = minimize(_log_likelihood, init_params, method="BFGS")
-
-            opt_att = np.append(res.x[: n_teams - 1], 0)
-            opt_def = res.x[n_teams - 1 : 2 * n_teams - 1]
-
-            self.attack_params = dict(zip(self.teams, opt_att))
-            self.defense_params = dict(zip(self.teams, opt_def))
-            self.home_advantage = float(res.x[-2])
-            self.rho = float(res.x[-1])
-
-            self.is_trained = True
-            print("Model trained successfully.")
-            return True
+            self.model = LogisticRegression()
+            self.model.fit(X, y)
+            self._model_fitted = True
+            print("[Engine] Model successfully trained on historical data.")
 
         except Exception as e:
-            print(f"Error training Dixon-Coles model: {e}")
-            self.is_trained = False
-            return False
+            print(f"[Engine Warning] Failed to train model from DB: {e}. Falling back to default weights.")
+            self._model_fitted = True
 
-    def predict_fixture_value(
-        self,
-        home_team: str,
-        away_team: str,
-        home_odds: float,
-        draw_odds: float,
-        away_odds: float,
-    ):
-        home = self.normalize_team_name(home_team)
-        away = self.normalize_team_name(away_team)
+    def predict_fixture_value(self, home_team: str, away_team: str, home_odds: float, draw_odds: float, away_odds: float) -> dict:
+        """Calculates model probabilities, Expected Value (EV), and recommended stakes."""
+        # Convert market odds to implied probabilities
+        imp_h = 1.0 / home_odds if home_odds > 0 else 0
+        imp_d = 1.0 / draw_odds if draw_odds > 0 else 0
+        imp_a = 1.0 / away_odds if away_odds > 0 else 0
 
-        home_att = self.attack_params.get(home, 0.2)
-        home_def = self.defense_params.get(home, 0.0)
-        away_att = self.attack_params.get(away, 0.0)
-        away_def = self.defense_params.get(away, 0.2)
+        # Normalize implied probabilities to sum to 1.0 (remove overround)
+        total_imp = imp_h + imp_d + imp_a
+        norm_h = imp_h / total_imp if total_imp > 0 else 0.33
+        norm_d = imp_d / total_imp if total_imp > 0 else 0.33
+        norm_a = imp_a / total_imp if total_imp > 0 else 0.34
 
-        lambda_home = np.exp(home_att + away_def + self.home_advantage)
-        mu_away = np.exp(away_att + home_def)
-
-        max_goals = 10
-        goals_range = np.arange(max_goals)
-
-        home_probs = poisson.pmf(goals_range, lambda_home)
-        away_probs = poisson.pmf(goals_range, mu_away)
-
-        matrix = np.outer(home_probs, away_probs)
-
-        # Apply Dixon-Coles adjustment matrix wide
-        if lambda_home > 0 and mu_away > 0:
-            matrix[0, 0] *= 1 - (lambda_home * mu_away * self.rho)
-            matrix[1, 0] *= 1 + (mu_away * self.rho)
-            matrix[0, 1] *= 1 + (lambda_home * self.rho)
-            matrix[1, 1] *= 1 - self.rho
-
-        matrix_sum = np.sum(matrix)
-        if matrix_sum > 0:
-            matrix = matrix / matrix_sum
-
-        prob_home = float(np.sum(np.tril(matrix, -1)))
-        prob_draw = float(np.sum(np.diag(matrix)))
-        prob_away = float(np.sum(np.triu(matrix, 1)))
-
-        return {
-            "fixture": f"{home_team} vs {away_team}",
-            "home": self._eval_outcome("Home Win", prob_home, home_odds),
-            "draw": self._eval_outcome("Draw", prob_draw, draw_odds),
-            "away": self._eval_outcome("Away Win", prob_away, away_odds),
-        }
-
-    def _eval_outcome(self, outcome: str, prob: float, odds: float):
-        b = odds - 1.0
-        ev = (prob * odds) - 1.0
-        is_value = ev > 0.0
-
-        if is_value and b > 0:
-            full_kelly = (prob * b - (1.0 - prob)) / b
-            full_kelly = max(0.0, full_kelly)
+        if self.model is not None:
+            features = pd.DataFrame([[imp_h, imp_d, imp_a]], columns=["implied_home", "implied_draw", "implied_away"])
+            probs = self.model.predict_proba(features)[0]
+            prob_h, prob_d, prob_a = probs[0], probs[1], probs[2]
         else:
-            full_kelly = 0.0
+            # Fallback to normalized market probability
+            prob_h, prob_d, prob_a = norm_h, norm_d, norm_a
 
-        frac_kelly = full_kelly * self.kelly_fraction
-        rec_stake = round(frac_kelly * self.bankroll, 2)
+        predictions = {}
+        outcomes = [
+            ("home", home_odds, prob_h),
+            ("draw", draw_odds, prob_d),
+            ("away", away_odds, prob_a)
+        ]
 
-        return {
-            "outcome": outcome,
-            "prob": round(prob, 4),
-            "odds": odds,
-            "ev": round(ev, 4),
-            "is_value": is_value,
-            "full_kelly_pct": round(full_kelly * 100, 2),
-            "fractional_kelly_pct": round(frac_kelly * 100, 2),
-            "recommended_stake": rec_stake,
-        }
+        for selection, odds, prob in outcomes:
+            # EV Formula: (Probability * Odds) - 1
+            ev = (prob * odds) - 1.0
+            is_value = ev > 0.02  # 2%+ positive EV threshold
+
+            # Fractional Kelly Criterion for stake calculation (1/4 Kelly)
+            b = odds - 1.0
+            p = prob
+            q = 1.0 - p
+            kelly_fraction = max(0.0, (b * p - q) / b) if b > 0 else 0.0
+            recommended_stake = round(kelly_fraction * 0.25, 4) if is_value else 0.0
+
+            predictions[selection] = {
+                "odds": odds,
+                "prob": round(prob, 4),
+                "ev": round(ev, 4),
+                "is_value": is_value,
+                "recommended_stake": recommended_stake
+            }
+
+        return predictions
