@@ -2,39 +2,39 @@ import streamlit as st
 import requests
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
+from datetime import date
 
-# Configure page layout
 st.set_page_config(
     page_title="EV & CLV Analytics Engine",
     page_icon="⚽",
     layout="wide"
 )
 
+# Sidebar Configuration
+st.sidebar.header("Configuration")
 API_BASE_URL = st.sidebar.text_input(
     "FastAPI Base URL", 
     value="https://betting-predictor-1bbf.onrender.com"
 )
 
-st.title("⚽ Expected Value & CLV Performance Engine")
-st.markdown("Track market beat percentages, yield, and log performance from your prediction engine.")
+if st.sidebar.button("🔄 Refresh Data"):
+    st.cache_data.clear()
+    st.rerun()
 
-# Sidebar Controls
-st.sidebar.header("Navigation & Actions")
+st.title("⚽ EPL EV & CLV Tracker")
 
-@st.cache_data(ttl=30)
-def fetch_performance_metrics():
+# Helper function for API GET requests
+def fetch_data(endpoint: str, params: dict = None):
     try:
-        response = requests.get(f"{API_BASE_URL}/clv/performance", timeout=10)
-        if response.status_code == 200:
-            return response.json()
+        res = requests.get(f"{API_BASE_URL}{endpoint}", params=params, timeout=10)
+        if res.status_code == 200:
+            return res.json()
     except Exception as e:
-        st.error(f"Error connecting to backend: {e}")
+        st.error(f"API Error ({endpoint}): {e}")
     return None
 
-metrics = fetch_performance_metrics()
-
-# --- TOP METRIC CARDS ---
+# --- TOP KPI METRICS ---
+metrics = fetch_data("/clv/performance")
 col1, col2, col3, col4 = st.columns(4)
 
 if metrics:
@@ -45,7 +45,7 @@ if metrics:
     col1.metric("Resolved Bets", f"{total_bets}")
     col2.metric("Avg CLV Beat", f"{avg_clv:+.2f}%", delta_color="normal" if avg_clv >= 0 else "inverse")
     col3.metric("Total Staked", f"${total_staked:,.2f}")
-    col4.metric("Engine Status", "Online🟢")
+    col4.metric("Engine Status", "Online 🟢")
 else:
     col1.metric("Resolved Bets", "N/A")
     col2.metric("Avg CLV Beat", "N/A")
@@ -54,104 +54,164 @@ else:
 
 st.divider()
 
-# --- TABS FOR WORKFLOWS ---
-tab_predict, tab_analytics, tab_log = st.tabs(["🎯 Live Odds & Predict", "📊 CLV Analytics", "📝 Log New Bet"])
+# --- DASHBOARD TABS ---
+tab_fixtures, tab_pending, tab_analytics = st.tabs([
+    "📅 Date Fixtures & Predictions", 
+    "⏳ Pending Bets (Update CLV)", 
+    "📊 CLV Analytics"
+])
 
-# TAB 1: PREDICT ENGINE
-with tab_predict:
-    st.subheader("Run Match EV Predictor")
-    with st.form("predict_form"):
-        f_col1, f_col2 = st.columns(2)
-        home_team = f_col1.text_input("Home Team", "Arsenal")
-        away_team = f_col2.text_input("Away Team", "Chelsea")
+# ==========================================
+# TAB 1: FIXTURES BY DATE & PROBABILITY %
+# ==========================================
+with tab_fixtures:
+    st.subheader("Upcoming Matches & Model Probabilities")
+    
+    c1, c2, c3 = st.columns([2, 2, 2])
+    selected_date = c1.date_input("Select Match Date", value=date.today())
+    bankroll = c2.number_input("Bankroll ($)", value=1000.0, step=50.0)
+    kelly_frac = c3.slider("Kelly Fraction", 0.1, 1.0, 0.25)
+    
+    # Fetch live odds & predictions from API
+    with st.spinner("Fetching market odds and generating predictions..."):
+        odds_data = fetch_data("/value-bets", params={"bankroll": bankroll, "kelly_fraction": kelly_frac})
         
-        o_col1, o_col2, o_col3 = st.columns(3)
-        home_odds = o_col1.number_input("Home Odds", min_value=1.01, value=2.10, step=0.05)
-        draw_odds = o_col2.number_input("Draw Odds", min_value=1.01, value=3.40, step=0.05)
-        away_odds = o_col3.number_input("Away Odds", min_value=1.01, value=3.80, step=0.05)
+    if odds_data and "fixtures" in odds_data:
+        fixtures_list = odds_data["fixtures"]
         
-        bankroll = st.number_input("Bankroll ($)", value=1000.0, step=50.0)
-        kelly_frac = st.slider("Kelly Fraction", 0.1, 1.0, 0.25)
+        # Filter fixtures by selected date (if date present in API payload)
+        date_str = selected_date.strftime("%Y-%m-%d")
+        matching_fixtures = [
+            f for f in fixtures_list 
+            if f.get("commence_time", "").startswith(date_str) or not f.get("commence_time")
+        ]
         
-        submitted = st.form_submit_button("Calculate Value & Stakes")
-        
-    if submitted:
-        payload = {
-            "home_team": home_team,
-            "away_team": away_team,
-            "home_odds": home_odds,
-            "draw_odds": draw_odds,
-            "away_odds": away_odds,
-            "bankroll": bankroll,
-            "kelly_fraction": kelly_frac
-        }
-        res = requests.post(f"{API_BASE_URL}/predict", json=payload)
-        if res.status_code == 200:
-            data = res.json()
-            st.success("Prediction calculated!")
+        if not matching_fixtures:
+            st.info(f"No scheduled matches found for {date_str}. Showing all retrieved live fixtures:")
+            matching_fixtures = fixtures_list
+
+        for idx, match in enumerate(matching_fixtures):
+            home = match.get("home_team", "Home")
+            away = match.get("away_team", "Away")
             
-            res_df = pd.DataFrame([
-                {"Selection": "Home", **data["home"]},
-                {"Selection": "Draw", **data["draw"]},
-                {"Selection": "Away", **data["away"]},
-            ])
-            st.dataframe(res_df, use_container_width=True)
-        else:
-            st.error("Failed to fetch prediction from engine.")
+            with st.expander(f"⚽ {home} vs {away}", expanded=True):
+                # Request model prediction for match odds
+                pred_payload = {
+                    "home_team": home,
+                    "away_team": away,
+                    "home_odds": match.get("home_odds", 2.0),
+                    "draw_odds": match.get("draw_odds", 3.2),
+                    "away_odds": match.get("away_odds", 3.5),
+                    "bankroll": bankroll,
+                    "kelly_fraction": kelly_frac
+                }
+                
+                pred_res = requests.post(f"{API_BASE_URL}/predict", json=pred_payload)
+                
+                if pred_res.status_code == 200:
+                    preds = pred_res.json()
+                    
+                    # Convert probabilities to formatted percentages
+                    home_pct = f"{preds['home']['prob'] * 100:.1f}%"
+                    draw_pct = f"{preds['draw']['prob'] * 100:.1f}%"
+                    away_pct = f"{preds['away']['prob'] * 100:.1f}%"
+                    
+                    p1, p2, p3 = st.columns(3)
+                    p1.metric(f"{home} Win", home_pct, f"Odds: {match.get('home_odds')}")
+                    p2.metric("Draw", draw_pct, f"Odds: {match.get('draw_odds')}")
+                    p3.metric(f"{away} Win", away_pct, f"Odds: {match.get('away_odds')}")
+                    
+                    # Form to directly log value bets from this fixture card
+                    st.markdown("**Log a Bet for this Fixture:**")
+                    with st.form(f"log_form_{idx}"):
+                        b1, b2, b3, b4 = st.columns(4)
+                        selection = b1.selectbox("Selection", ["home", "draw", "away"], key=f"sel_{idx}")
+                        placed_odds = b2.number_input("Placed Odds", value=float(match.get(f"{selection}_odds", 2.0)), key=f"odds_{idx}")
+                        stake = b3.number_input("Stake ($)", value=float(preds[selection]["recommended_stake"]), key=f"stake_{idx}")
+                        log_btn = b4.form_submit_button("📌 Log Bet")
+                        
+                        if log_btn:
+                            log_payload = {
+                                "fixture": f"{home} vs {away}",
+                                "home_team": home,
+                                "away_team": away,
+                                "bet_selection": selection,
+                                "placed_odds": placed_odds,
+                                "model_prob": preds[selection]["prob"],
+                                "model_ev": preds[selection]["ev"],
+                                "recommended_stake": stake
+                            }
+                            res_log = requests.post(f"{API_BASE_URL}/clv/log-bet", json=log_payload)
+                            if res_log.status_code in [200, 201]:
+                                st.success(f"Logged! Snapshot ID #{res_log.json().get('snapshot_id')}")
+                                st.cache_data.clear()
+                            else:
+                                st.error("Failed to store bet snapshot.")
+    else:
+        st.warning("No odds retrieved. Check API connection or Odds API key configuration.")
 
-# TAB 2: ANALYTICS VISUALIZATION
+# ==========================================
+# TAB 2: PENDING BETS & CLOSING LINE UPDATER
+# ==========================================
+with tab_pending:
+    st.subheader("Update Closing Lines & Settle Bets")
+    
+    # Fetch logged bets from database
+    pending_bets = fetch_data("/clv/pending") # Endpoint listing unresolved bets
+    
+    if pending_bets and len(pending_bets) > 0:
+        for bet in pending_bets:
+            b_id = bet.get("id")
+            fixture = bet.get("fixture")
+            placed = bet.get("placed_odds")
+            selection = bet.get("bet_selection")
+            
+            with st.container(border=True):
+                st.markdown(f"**Snapshot #{b_id}: {fixture}** | Selection: `{selection.upper()}` @ `{placed}`")
+                
+                with st.form(f"update_clv_form_{b_id}"):
+                    u1, u2, u3 = st.columns([2, 2, 1])
+                    closing_odds = u1.number_input("Closing Odds", min_value=1.01, value=float(placed), step=0.05, key=f"close_{b_id}")
+                    result = u2.selectbox("Result", ["WON", "LOST", "VOID"], key=f"res_{b_id}")
+                    submit_update = u3.form_submit_button("Submit CLV")
+                    
+                    if submit_update:
+                        update_payload = {
+                            "snapshot_id": b_id,
+                            "closing_odds": closing_odds,
+                            "result": result
+                        }
+                        up_res = requests.post(f"{API_BASE_URL}/clv/update-closing", json=update_payload)
+                        if up_res.status_code == 200:
+                            st.success(f"Snapshot #{b_id} updated successfully!")
+                            st.cache_data.clear()
+                            st.rerun()
+                        else:
+                            st.error("Failed to update snapshot.")
+    else:
+        st.info("No pending bets found waiting for closing lines.")
+
+# ==========================================
+# TAB 3: CLV ANALYTICS VISUALIZATION
+# ==========================================
 with tab_analytics:
-    st.subheader("CLV & Yield Progression")
+    st.subheader("Beat Closing Line (BCL %) Performance")
     
-    # Sample mock visualizer for distribution (Replace with actual endpoint DataFrame if available)
-    sample_data = pd.DataFrame({
-        "Bet #": list(range(1, 11)),
-        "CLV Beat %": [5.2, -1.5, 7.69, 3.1, 2.4, -0.8, 6.5, 4.2, 1.1, 8.0],
-        "Cumulative Staked": [25, 50, 90.54, 120, 150, 175, 210, 240, 260, 300]
-    })
+    resolved_bets = fetch_data("/clv/history") # Endpoint listing resolved bets
     
-    fig_clv = px.bar(
-        sample_data, 
-        x="Bet #", 
-        y="CLV Beat %", 
-        color="CLV Beat %",
-        color_continuous_scale="RdYlGn",
-        title="Beat Closing Line (BCL %) per Bet"
-    )
-    st.plotly_chart(fig_clv, use_container_width=True)
-
-# TAB 3: LOG BETS
-with tab_log:
-    st.subheader("Log Bet Snapshot to Database")
-    with st.form("log_bet_form"):
-        l_col1, l_col2 = st.columns(2)
-        fixture = l_col1.text_input("Fixture", "Arsenal vs Chelsea")
-        selection = l_col2.selectbox("Selection", ["home", "draw", "away"])
-        
-        p_col1, p_col2 = st.columns(2)
-        placed_odds = p_col1.number_input("Placed Odds", value=2.10)
-        model_prob = p_col2.number_input("Model Probability", value=0.523)
-        
-        e_col1, e_col2 = st.columns(2)
-        model_ev = e_col1.number_input("Model EV", value=0.098)
-        recommended_stake = e_col2.number_input("Recommended Stake ($)", value=24.50)
-        
-        log_submitted = st.form_submit_button("Submit to Database")
-        
-    if log_submitted:
-        log_payload = {
-            "fixture": fixture,
-            "home_team": fixture.split(" vs ")[0] if " vs " in fixture else "Home",
-            "away_team": fixture.split(" vs ")[1] if " vs " in fixture else "Away",
-            "bet_selection": selection,
-            "placed_odds": placed_odds,
-            "model_prob": model_prob,
-            "model_ev": model_ev,
-            "recommended_stake": recommended_stake
-        }
-        log_res = requests.post(f"{API_BASE_URL}/clv/log-bet", json=log_payload)
-        if log_res.status_code in [200, 201]:
-            st.success(f"Log stored! Snapshot ID: {log_res.json().get('snapshot_id')}")
-            st.cache_data.clear()
-        else:
-            st.error("Failed to log bet to PostgreSQL.")
+    if resolved_bets:
+        df = pd.DataFrame(resolved_bets)
+        if not df.empty and "bcl_percentage" in df.columns:
+            fig = px.bar(
+                df, 
+                x="id", 
+                y="bcl_percentage", 
+                color="bcl_percentage",
+                color_continuous_scale="RdYlGn",
+                labels={"id": "Snapshot ID", "bcl_percentage": "BCL %"},
+                title="CLV Beat % Across Resolved Bets"
+            )
+            st.plotly_chart(fig, use_container_width=True)
+            st.dataframe(df, use_container_width=True)
+    else:
+        st.info("Settle pending bets to populate historical CLV analytics charts.")
