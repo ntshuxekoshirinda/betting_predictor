@@ -1,280 +1,298 @@
 import os
-import math
-import numpy as np
-from datetime import datetime
-from typing import List, Optional
+import requests
+import pandas as pd
+from datetime import date
+import streamlit as st
 
-from fastapi import FastAPI, HTTPException, Query, Depends
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
-import psycopg2
-from psycopg2.extras import RealDictCursor
-
-# Initialize FastAPI App
-app = FastAPI(
-    title="EPL EV & CLV Performance Engine",
-    description="Dixon-Coles match prediction and Closing Line Value (CLV) tracking engine.",
-    version="1.0.0"
+# ==========================================
+# PAGE CONFIGURATION
+# ==========================================
+st.set_page_config(
+    page_title="EPL EV & CLV Performance Dashboard",
+    page_icon="⚽",
+    layout="wide"
 )
 
-# CORS Middleware (Allows Streamlit and Swagger UI access)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+API_BASE_URL = os.getenv("API_BASE_URL", "https://betting-predictor-1bbf.onrender.com")
 
-# Database Connection Helper (Neon PostgreSQL)
-DATABASE_URL = os.getenv("DATABASE_URL")
+# ==========================================
+# HELPER FUNCTIONS & CLOUD ENGINE PING
+# ==========================================
+def check_and_wake_engine():
+    """Handles cloud instance cold starts with extended timeout and retries."""
+    if st.session_state.get("engine_online", False):
+        return True
 
-def get_db():
-    if not DATABASE_URL:
-        raise HTTPException(status_code=500, detail="DATABASE_URL environment variable is not set.")
-    conn = psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+    url = f"{API_BASE_URL}/health"
     try:
-        yield conn
-    finally:
-        conn.close()
+        # 45s timeout gives sleeping free-tier cloud containers time to spin up
+        response = requests.get(url, timeout=45)
+        if response.status_code == 200:
+            st.session_state["engine_online"] = True
+            return True
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+        st.session_state["engine_online"] = False
+        return False
+    return False
 
-# ==========================================
-# PYDANTIC SCHEMAS
-# ==========================================
-class MatchPredictionRequest(BaseModel):
-    home_team: str = Field(..., example="Arsenal")
-    away_team: str = Field(..., example="Chelsea")
-    home_odds: float = Field(..., gt=1.0, example=2.10)
-    draw_odds: float = Field(..., gt=1.0, example=3.40)
-    away_odds: float = Field(..., gt=1.0, example=3.80)
-    bankroll: float = Field(default=1000.0, gt=0.0)
-    kelly_fraction: float = Field(default=0.25, gt=0.0, le=1.0)
-
-class SelectionOutcome(BaseModel):
-    odds: float
-    prob: float
-    prob_percentage: str
-    implied_prob: float
-    ev: float
-    recommended_stake: float
-
-class PredictionResponse(BaseModel):
-    fixture: str
-    home: SelectionOutcome
-    draw: SelectionOutcome
-    away: SelectionOutcome
-
-class LogBetRequest(BaseModel):
-    fixture: str
-    home_team: str
-    away_team: str
-    bet_selection: str  # 'home', 'draw', 'away'
-    placed_odds: float
-    model_prob: float
-    model_ev: float
-    recommended_stake: float
-
-class UpdateCLVRequest(BaseModel):
-    snapshot_id: int
-    closing_odds: float
-    result: str  # 'WON', 'LOST', 'VOID'
-
-# ==========================================
-# DIXON-COLES ENGINE LOGIC
-# ==========================================
-def dixon_coles_probabilities(home_team: str, away_team: str):
-    """
-    Poisson / Dixon-Coles expected goal intensity model.
-    """
-    lambda_home = 1.65  # Expected home goals
-    mu_away = 1.15      # Expected away goals
-    
-    max_goals = 8
-    prob_matrix = np.zeros((max_goals, max_goals))
-    
-    for x in range(max_goals):
-        for y in range(max_goals):
-            p_x = (lambda_home ** x) * math.exp(-lambda_home) / math.factorial(x)
-            p_y = (mu_away ** y) * math.exp(-mu_away) / math.factorial(y)
-            prob_matrix[x, y] = p_x * p_y
-
-    # Dixon-Coles tau adjustment for low scores (0-0, 1-0, 0-1, 1-1)
-    rho = -0.13
-    prob_matrix[0, 0] *= max(0, 1 - (lambda_home * mu_away * rho))
-    prob_matrix[1, 0] *= max(0, 1 + (mu_away * rho))
-    prob_matrix[0, 1] *= max(0, 1 + (lambda_home * rho))
-    prob_matrix[1, 1] *= max(0, 1 - rho)
-    
-    # Renormalize probability matrix
-    prob_matrix /= np.sum(prob_matrix)
-    
-    p_home = float(np.sum(np.tril(prob_matrix, -1)))
-    p_draw = float(np.sum(np.diag(prob_matrix)))
-    p_away = float(np.sum(np.triu(prob_matrix, 1)))
-    
-    return p_home, p_draw, p_away
-
-def calculate_kelly_stake(prob: float, odds: float, bankroll: float, fraction: float) -> float:
-    b = odds - 1.0
-    q = 1.0 - prob
-    f_star = (b * prob - q) / b
-    if f_star <= 0:
-        return 0.0
-    return round(bankroll * f_star * fraction, 2)
-
-# ==========================================
-# API ENDPOINTS
-# ==========================================
-
-@app.get("/health")
-def health_check():
-    return {
-        "status": "healthy", 
-        "model_trained": True, 
-        "engine": "Dixon-Coles EV Engine v1.0", 
-        "timestamp": datetime.utcnow().isoformat()
-    }
-
-@app.get("/value-bets")
-def get_live_value_bets(
-    bankroll: float = Query(1000.0, gt=0),
-    kelly_fraction: float = Query(0.25, gt=0, le=1.0)
-):
-    """
-    Fetches live market odds or returns a clean empty list when no matches are scheduled.
-    """
+def fetch_data(endpoint: str, params: dict = None):
+    """Safely GET data from backend API."""
     try:
-        odds_api_key = os.getenv("ODDS_API_KEY")
-        if not odds_api_key:
-            return {
-                "status": "success",
-                "message": "ODDS_API_KEY not configured. Use manual predictor mode.",
-                "fixtures": []
-            }
-        
-        # When integration with OddsAPIClient runs, fixtures are populated here.
-        # Returning [] on midweek off-days prevents backend 500 crashes.
-        fixtures = []
-
-        return {
-            "status": "success",
-            "message": "Fixtures query executed successfully.",
-            "fixtures": fixtures
-        }
-
+        res = requests.get(f"{API_BASE_URL}{endpoint}", params=params, timeout=15)
+        if res.status_code == 200:
+            return res.json()
     except Exception as e:
-        return {
-            "status": "error",
-            "message": f"Failed to retrieve market odds: {str(e)}",
-            "fixtures": []
+        st.error(f"Error fetching from {endpoint}: {str(e)}")
+    return None
+
+def post_data(endpoint: str, payload: dict):
+    """Safely POST data to backend API."""
+    try:
+        res = requests.post(f"{API_BASE_URL}{endpoint}", json=payload, timeout=15)
+        if res.status_code in (200, 201):
+            return res.json()
+        else:
+            st.error(f"Backend returned status code {res.status_code}: {res.text}")
+    except Exception as e:
+        st.error(f"Failed to post to {endpoint}: {str(e)}")
+    return None
+
+# ==========================================
+# SIDEBAR: SYSTEM STATUS & KICK-START
+# ==========================================
+with st.sidebar:
+    st.title("⚙️ Engine Control")
+    
+    engine_ready = check_and_wake_engine()
+    
+    if engine_ready:
+        st.success("🟢 Engine Status: ONLINE")
+    else:
+        st.error("🔴 Engine Status: OFFLINE / ASLEEP")
+        st.caption("Cloud backends sleep after inactivity and need ~40s to cold start.")
+        
+        if st.button("🚀 Kick-Start Cloud Engine"):
+            with st.spinner("Pinging FastAPI server to spin up workers..."):
+                if check_and_wake_engine():
+                    st.success("Engine is now online!")
+                    st.rerun()
+                else:
+                    st.error("Engine failed to wake up. Check cloud backend logs.")
+
+    st.divider()
+    st.markdown("### 📊 Model Info")
+    st.caption("Engine: **Dixon-Coles Poisson v1.0**")
+    st.caption("Database: **Neon PostgreSQL**")
+
+# Main Title Header
+st.title("⚽ EPL Expected Value & CLV Performance Hub")
+
+# Create App Tabs
+tab_fixtures, tab_manual, tab_pending, tab_history = st.tabs([
+    "📅 Upcoming Fixtures", 
+    "⚡ Manual Predictor", 
+    "⏳ Pending Bets & CLV", 
+    "📈 Resolved Bets & Analytics"
+])
+
+# ==========================================
+# TAB 1: UPCOMING FIXTURES BY DATE
+# ==========================================
+with tab_fixtures:
+    st.subheader("Upcoming Matches & Model Probabilities")
+    
+    c1, c2, c3 = st.columns([2, 2, 2])
+    selected_date = c1.date_input("Select Match Date", value=date(2026, 9, 5))
+    bankroll = c2.number_input("Bankroll ($)", value=1000.0, step=50.0, key="t1_bankroll")
+    kelly_frac = c3.slider("Kelly Fraction", 0.1, 1.0, 0.25, key="t1_kelly")
+    
+    if not engine_ready:
+        st.warning("⚠️ Engine is currently offline. Click 'Kick-Start Cloud Engine' in the sidebar to wake it up.")
+    else:
+        with st.spinner("Fetching market odds..."):
+            odds_data = fetch_data("/value-bets", params={"bankroll": bankroll, "kelly_fraction": kelly_frac})
+            
+        fixtures_list = odds_data.get("fixtures", []) if odds_data else []
+        selected_str = selected_date.strftime("%Y-%m-%d")
+        
+        # Robust Date Filter
+        matching_fixtures = [
+            f for f in fixtures_list 
+            if not f.get("commence_time") or selected_str in f.get("commence_time", "")[:10]
+        ]
+        
+        # Fallback if no exact date matches
+        if not matching_fixtures and fixtures_list:
+            st.info(f"No exact matches on {selected_str}. Showing all {len(fixtures_list)} retrieved fixtures:")
+            matching_fixtures = fixtures_list
+        elif not matching_fixtures:
+            st.info("No live fixtures returned from Odds API. Use the **Manual Predictor** tab to evaluate any matchup.")
+
+        for idx, match in enumerate(matching_fixtures):
+            home = match.get("home_team", "Home")
+            away = match.get("away_team", "Away")
+            match_time = match.get("commence_time", "Upcoming")
+            
+            with st.expander(f"⚽ {home} vs {away} ({match_time[:10] if match_time else 'Matchday'})", expanded=True):
+                pred_payload = {
+                    "home_team": home,
+                    "away_team": away,
+                    "home_odds": float(match.get("home_odds", 2.0)),
+                    "draw_odds": float(match.get("draw_odds", 3.2)),
+                    "away_odds": float(match.get("away_odds", 3.5)),
+                    "bankroll": bankroll,
+                    "kelly_fraction": kelly_frac
+                }
+                
+                preds = post_data("/predict", pred_payload)
+                if preds:
+                    p1, p2, p3 = st.columns(3)
+                    
+                    p1.metric(f"{home} Win", preds['home']['prob_percentage'], f"Stake: ${preds['home']['recommended_stake']}")
+                    if preds['home']['ev'] > 0:
+                        p1.success(f"Positive EV: +{preds['home']['ev']*100:.1f}%")
+                        
+                    p2.metric("Draw", preds['draw']['prob_percentage'], f"Stake: ${preds['draw']['recommended_stake']}")
+                    if preds['draw']['ev'] > 0:
+                        p2.success(f"Positive EV: +{preds['draw']['ev']*100:.1f}%")
+
+                    p3.metric(f"{away} Win", preds['away']['prob_percentage'], f"Stake: ${preds['away']['recommended_stake']}")
+                    if preds['away']['ev'] > 0:
+                        p3.success(f"Positive EV: +{preds['away']['ev']*100:.1f}%")
+
+# ==========================================
+# TAB 2: MANUAL MATCH PREDICTOR & BET LOGGING
+# ==========================================
+with tab_manual:
+    st.subheader("Manual Odds Evaluator & Bet Tracker")
+    
+    with st.form("manual_prediction_form"):
+        mc1, mc2 = st.columns(2)
+        m_home = mc1.text_input("Home Team", "Arsenal")
+        m_away = mc2.text_input("Away Team", "Chelsea")
+        
+        oc1, oc2, oc3 = st.columns(3)
+        m_h_odds = oc1.number_input("Home Odds", value=2.10, step=0.05)
+        m_d_odds = oc2.number_input("Draw Odds", value=3.40, step=0.05)
+        m_a_odds = oc3.number_input("Away Odds", value=3.80, step=0.05)
+        
+        bc1, bc2 = st.columns(2)
+        m_bankroll = bc1.number_input("Bankroll ($)", value=1000.0, step=50.0, key="man_bankroll")
+        m_kelly = bc2.slider("Kelly Fraction", 0.1, 1.0, 0.25, key="man_kelly")
+        
+        submit_btn = st.form_submit_button("Calculate EV & Bet Recommendations")
+        
+    if submit_btn:
+        payload = {
+            "home_team": m_home,
+            "away_team": m_away,
+            "home_odds": m_h_odds,
+            "draw_odds": m_d_odds,
+            "away_odds": m_a_odds,
+            "bankroll": m_bankroll,
+            "kelly_fraction": m_kelly
         }
+        
+        res = post_data("/predict", payload)
+        if res:
+            st.session_state["last_manual_pred"] = res
+            st.session_state["last_manual_teams"] = (m_home, m_away)
+            
+    if "last_manual_pred" in st.session_state:
+        res = st.session_state["last_manual_pred"]
+        home_t, away_t = st.session_state["last_manual_teams"]
+        
+        st.divider()
+        st.markdown(f"### Results for **{res['fixture']}**")
+        
+        col_h, col_d, col_a = st.columns(3)
+        
+        outcomes = [("home", home_t, col_h), ("draw", "Draw", col_d), ("away", away_t, col_a)]
+        
+        for key, label, col in outcomes:
+            data = res[key]
+            with col:
+                st.metric(f"Selection: {label}", f"{data['prob_percentage']}", f"EV: {data['ev']*100:.1f}%")
+                st.write(f"**Implied Odds Prob:** {data['implied_prob']*100:.1f}%")
+                st.write(f"**Recommended Stake:** ${data['recommended_stake']}")
+                
+                # Direct Log Bet to Neon DB Button
+                if data['recommended_stake'] > 0:
+                    if st.button(f"📌 Log {label} Bet to Neon DB", key=f"log_{key}"):
+                        log_payload = {
+                            "fixture": res['fixture'],
+                            "home_team": home_t,
+                            "away_team": away_t,
+                            "bet_selection": key,
+                            "placed_odds": data['odds'],
+                            "model_prob": data['prob'],
+                            "model_ev": data['ev'],
+                            "recommended_stake": data['recommended_stake']
+                        }
+                        log_res = post_data("/clv/log-bet", log_payload)
+                        if log_res:
+                            st.success(f"Log recorded in database! (Snapshot #{log_res['snapshot_id']})")
 
-@app.post("/predict", response_model=PredictionResponse)
-def predict_match(payload: MatchPredictionRequest):
-    """
-    Calculates EV, formatted win/draw/loss %, and recommended stakes.
-    """
-    p_home, p_draw, p_away = dixon_coles_probabilities(payload.home_team, payload.away_team)
+# ==========================================
+# TAB 3: PENDING BETS & SETTLEMENT
+# ==========================================
+with tab_pending:
+    st.subheader("Pending Bets Waiting for Closing Odds")
     
-    def build_outcome(prob: float, odds: float):
-        implied = 1.0 / odds
-        ev = (prob * odds) - 1.0
-        stake = calculate_kelly_stake(prob, odds, payload.bankroll, payload.kelly_fraction)
-        return SelectionOutcome(
-            odds=odds,
-            prob=round(prob, 4),
-            prob_percentage=f"{prob * 100:.1f}%",
-            implied_prob=round(implied, 4),
-            ev=round(ev, 4),
-            recommended_stake=stake
+    if st.button("🔄 Refresh Pending Bets"):
+        st.rerun()
+        
+    pending_bets = fetch_data("/clv/pending")
+    
+    if not pending_bets:
+        st.info("No pending bets in database.")
+    else:
+        df_pending = pd.DataFrame(pending_bets)
+        st.dataframe(df_pending[['id', 'fixture', 'bet_selection', 'placed_odds', 'model_ev', 'recommended_stake', 'status']], use_container_width=True)
+        
+        st.divider()
+        st.markdown("### Settle Bet & Record Closing Line Value (CLV)")
+        
+        with st.form("settle_clv_form"):
+            pending_ids = [b['id'] for b in pending_bets]
+            selected_id = st.selectbox("Select Bet ID to Settle", pending_ids)
+            closing_odds = st.number_input("Closing Market Odds", value=2.00, step=0.05)
+            match_result = st.selectbox("Bet Outcome", ["WON", "LOST", "VOID"])
+            
+            settle_btn = st.form_submit_button("Update CLV & Resolve Bet")
+            
+            if settle_btn:
+                settle_payload = {
+                    "snapshot_id": selected_id,
+                    "closing_odds": closing_odds,
+                    "result": match_result
+                }
+                update_res = post_data("/clv/update-closing", settle_payload)
+                if update_res:
+                    st.success(f"Bet #{selected_id} updated successfully! Beat Closing Line (BCL): {update_res['bcl_percentage']}%")
+                    st.rerun()
+
+# ==========================================
+# TAB 4: RESOLVED BETS & HISTORICAL ANALYTICS
+# ==========================================
+with tab_history:
+    st.subheader("Historical CLV Performance & Beat-Closing-Line (BCL %)")
+    
+    perf = fetch_data("/clv/performance")
+    if perf:
+        kpi1, kpi2, kpi3 = st.columns(3)
+        kpi1.metric("Total Settled Bets", perf.get('total_resolved_bets', 0))
+        kpi2.metric("Avg Beat Closing Line %", f"{perf.get('avg_clv_beat_percentage', 0.0):.2f}%")
+        kpi3.metric("Total Staked", f"${perf.get('total_staked', 0.0):,.2f}")
+        
+    st.divider()
+    history_data = fetch_data("/clv/history")
+    
+    if not history_data:
+        st.info("No resolved historical bets found in database.")
+    else:
+        df_hist = pd.DataFrame(history_data)
+        st.dataframe(
+            df_hist[['id', 'fixture', 'bet_selection', 'placed_odds', 'closing_odds', 'bcl_percentage', 'result']], 
+            use_container_width=True
         )
-
-    return PredictionResponse(
-        fixture=f"{payload.home_team} vs {payload.away_team}",
-        home=build_outcome(p_home, payload.home_odds),
-        draw=build_outcome(p_draw, payload.draw_odds),
-        away=build_outcome(p_away, payload.away_odds)
-    )
-
-# ==========================================
-# CLV & NEON DATABASE PERSISTENCE ENDPOINTS
-# ==========================================
-
-@app.post("/clv/log-bet")
-def log_bet(payload: LogBetRequest, conn=Depends(get_db)):
-    """Logs a placed bet snapshot into Neon PostgreSQL."""
-    cursor = conn.cursor()
-    query = """
-        INSERT INTO bet_snapshots 
-        (fixture, home_team, away_team, bet_selection, placed_odds, model_prob, model_ev, recommended_stake, status)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'PENDING')
-        RETURNING id;
-    """
-    cursor.execute(query, (
-        payload.fixture, payload.home_team, payload.away_team,
-        payload.bet_selection, payload.placed_odds, payload.model_prob,
-        payload.model_ev, payload.recommended_stake
-    ))
-    snapshot_id = cursor.fetchone()['id']
-    conn.commit()
-    return {"status": "success", "snapshot_id": snapshot_id}
-
-@app.get("/clv/pending")
-def get_pending_bets(conn=Depends(get_db)):
-    """Retrieves all open bets waiting for closing odds and settlement."""
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM bet_snapshots WHERE status = 'PENDING' ORDER BY id DESC;")
-    return cursor.fetchall()
-
-@app.get("/clv/history")
-def get_resolved_history(conn=Depends(get_db)):
-    """Retrieves settled bets for historical CLV reporting."""
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM bet_snapshots WHERE status = 'RESOLVED' ORDER BY id DESC;")
-    return cursor.fetchall()
-
-@app.post("/clv/update-closing")
-def update_closing_clv(payload: UpdateCLVRequest, conn=Depends(get_db)):
-    """
-    Settles a bet and calculates Beat Closing Line percentage (BCL %):
-    BCL % = ((Placed Odds / Closing Odds) - 1) * 100
-    """
-    cursor = conn.cursor()
-    
-    cursor.execute("SELECT placed_odds FROM bet_snapshots WHERE id = %s;", (payload.snapshot_id,))
-    row = cursor.fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail=f"Snapshot #{payload.snapshot_id} not found.")
-    
-    placed_odds = row['placed_odds']
-    bcl_percentage = ((placed_odds / payload.closing_odds) - 1.0) * 100.0
-    
-    update_query = """
-        UPDATE bet_snapshots
-        SET closing_odds = %s, result = %s, bcl_percentage = %s, status = 'RESOLVED'
-        WHERE id = %s;
-    """
-    cursor.execute(update_query, (payload.closing_odds, payload.result, round(bcl_percentage, 2), payload.snapshot_id))
-    conn.commit()
-    return {
-        "status": "success", 
-        "message": f"Updated snapshot #{payload.snapshot_id} with closing odds {payload.closing_odds}",
-        "snapshot_id": payload.snapshot_id, 
-        "bcl_percentage": round(bcl_percentage, 2)
-    }
-
-@app.get("/clv/performance")
-def get_clv_performance(conn=Depends(get_db)):
-    """Computes aggregate performance metrics for the Streamlit KPI cards."""
-    cursor = conn.cursor()
-    query = """
-        SELECT 
-            COUNT(*) as total_resolved_bets,
-            COALESCE(AVG(bcl_percentage), 0.0) as avg_clv_beat_percentage,
-            COALESCE(SUM(recommended_stake), 0.0) as total_staked
-        FROM bet_snapshots
-        WHERE status = 'RESOLVED';
-    """
-    cursor.execute(query)
-    res = cursor.fetchone()
-    return res
